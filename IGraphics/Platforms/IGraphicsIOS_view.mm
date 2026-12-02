@@ -478,6 +478,15 @@ extern StaticStorage<CoreTextFontDescriptor> sFontDescriptorCache;
 
 - (void) removeFromSuperview
 {
+  // The IGraphics this view points at is deleted when the editor closes. Take down a menu that is still showing,
+  // without its delegate, so its dismissal cannot call back into the deleted IGraphics.
+  if (mMenuNavigationController)
+  {
+    mMenuNavigationController.popoverPresentationController.delegate = nil;
+    if (mMenuNavigationController.presentingViewController)
+      [mMenuNavigationController dismissViewControllerAnimated:NO completion:nil];
+  }
+
   [self.displayLink invalidate];
   self.displayLink = nil;
   mTextField = nil;
@@ -977,7 +986,8 @@ extern StaticStorage<CoreTextFontDescriptor> sFontDescriptorCache;
 
 - (void) presentationControllerDidDismiss: (UIPresentationController*) presentationController
 {
-  mGraphics->SetControlValueAfterPopupMenu(nullptr);
+  if (mGraphics)
+    mGraphics->SetControlValueAfterPopupMenu(nullptr);
 }
 
 - (void) documentPicker:(UIDocumentPickerViewController*) controller didPickDocumentsAtURLs:(NSArray <NSURL*>*) urls
