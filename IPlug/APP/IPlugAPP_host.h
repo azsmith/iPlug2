@@ -221,10 +221,20 @@ public:
   void ProbeMidiIO();
   bool InitMidi();
   bool CloseAudio();
-  bool InitAudio(uint32_t inId, uint32_t outId, uint32_t sr, uint32_t iovs);
+  /** @param inId The input device, or std::nullopt to open the stream output-only (input "off") */
+  bool InitAudio(std::optional<uint32_t> inId, uint32_t outId, uint32_t sr, uint32_t iovs);
   bool AudioSettingsInStateAreEqual(AppState& os, AppState& ns);
   bool MIDISettingsInStateAreEqual(AppState& os, AppState& ns);
-  uint32_t ResolveSystemSampleRate(uint32_t inputDeviceId, uint32_t outputDeviceId);
+  uint32_t ResolveSystemSampleRate(std::optional<uint32_t> inputDeviceId, uint32_t outputDeviceId);
+
+  /** @return \c true if the audio input device is set to "off", so the stream opens output-only */
+  bool AudioInputIsOff() const;
+
+  /** Tells the user about an audio problem. Before the main window exists the message is kept
+   * and shown by ShowPendingAudioAlert() once it does. */
+  void ReportAudioProblem(const char* message);
+  bool HasPendingAudioAlert() const { return !mPendingAudioAlert.empty(); }
+  void ShowPendingAudioAlert();
 
   bool TryToChangeAudioDriverType();
   bool TryToChangeAudio();
@@ -285,6 +295,10 @@ private:
   uint32_t mOpenedInputChans = 0;
   uint32_t mOpenedOutputChans = 0;
   std::vector<double> mSilenceBuf; // silence for missing input channels
+  std::vector<double> mOutputScratch; // plugin outputs, when the device has fewer channels than the plugin
+  std::string mLastAudioError; // why the last InitAudio failed
+  std::string mPendingAudioAlert; // raised before the main window existed
+  std::string mLowRateWarnedFor; // devices + rate already warned about, so Apply does not nag
   bool mExiting = false;
   std::atomic<bool> mAudioEnding {false};
   std::atomic<bool> mAudioDone {false};

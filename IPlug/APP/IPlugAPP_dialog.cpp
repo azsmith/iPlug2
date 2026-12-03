@@ -33,6 +33,7 @@ using namespace igraphics;
 #endif
 
 #define IDT_SCREENSHOT_TIMER 1001
+#define IDT_AUDIO_ALERT_TIMER 1002
 
 
 // check the input and output devices, find matching srs
@@ -111,6 +112,15 @@ void IPlugAPPHost::PopulateAudioOutputList(HWND hwndDlg, RtAudio::DeviceInfo* in
   buf.SetFormatted(20, "%i", i+1);
   SendDlgItemMessage(hwndDlg,IDC_COMBO_AUDIO_OUT_R,CB_ADDSTRING,0,(LPARAM)buf.Get());
 
+  if (info->outputChannels == 1)
+  {
+    // Mono device: both plugin outputs are folded down to its one channel
+    SendDlgItemMessage(hwndDlg,IDC_COMBO_AUDIO_OUT_L,CB_ADDSTRING,0,(LPARAM)buf.Get());
+    SendDlgItemMessage(hwndDlg,IDC_COMBO_AUDIO_OUT_L,CB_SETCURSEL, 0, 0);
+    SendDlgItemMessage(hwndDlg,IDC_COMBO_AUDIO_OUT_R,CB_SETCURSEL, 0, 0);
+    return;
+  }
+
   SendDlgItemMessage(hwndDlg,IDC_COMBO_AUDIO_OUT_L,CB_SETCURSEL, mState.mAudioOutChanL - 1, 0);
   SendDlgItemMessage(hwndDlg,IDC_COMBO_AUDIO_OUT_R,CB_SETCURSEL, mState.mAudioOutChanR - 1, 0);
 }
@@ -140,6 +150,18 @@ void IPlugAPPHost::PopulateDriverSpecificControls(HWND hwndDlg)
   SendDlgItemMessage(hwndDlg,IDC_COMBO_AUDIO_IN_DEV,CB_RESETCONTENT,0,0);
   SendDlgItemMessage(hwndDlg,IDC_COMBO_AUDIO_OUT_DEV,CB_RESETCONTENT,0,0);
 
+  // "off" heads the input list (as it does the MIDI lists) and opens the stream output-only.
+  // ASIO has one device for both directions, so it is not offered there.
+#ifdef OS_WIN
+  const bool offerInputOff = driverType != kDeviceASIO;
+#else
+  const bool offerInputOff = true;
+#endif
+  const bool inputOff = offerInputOff && AudioInputIsOff();
+
+  if (offerInputOff)
+    SendDlgItemMessage(hwndDlg,IDC_COMBO_AUDIO_IN_DEV,CB_ADDSTRING,0,(LPARAM)OFF_TEXT);
+
   for (int i = 0; i<mAudioInputDevIDs.size(); i++)
   {
     SendDlgItemMessage(hwndDlg,IDC_COMBO_AUDIO_IN_DEV,CB_ADDSTRING,0,(LPARAM)GetAudioDeviceName(mAudioInputDevIDs[i]).c_str());
@@ -161,14 +183,19 @@ void IPlugAPPHost::PopulateDriverSpecificControls(HWND hwndDlg)
     SendDlgItemMessage(hwndDlg,IDC_COMBO_AUDIO_IN_DEV,CB_SETCURSEL, outdevidx, 0);
   else
 #endif
-    SendDlgItemMessage(hwndDlg,IDC_COMBO_AUDIO_IN_DEV,CB_SETCURSEL, indevidx, 0);
+    SendDlgItemMessage(hwndDlg,IDC_COMBO_AUDIO_IN_DEV,CB_SETCURSEL, inputOff ? 0 : indevidx + (offerInputOff ? 1 : 0), 0);
 
   SendDlgItemMessage(hwndDlg,IDC_COMBO_AUDIO_OUT_DEV,CB_SETCURSEL, outdevidx, 0);
 
   RtAudio::DeviceInfo inputDevInfo;
   RtAudio::DeviceInfo outputDevInfo;
 
-  if (mDAC && mAudioInputDevIDs.size())
+  if (inputOff)
+  {
+    SendDlgItemMessage(hwndDlg,IDC_COMBO_AUDIO_IN_L,CB_RESETCONTENT,0,0);
+    SendDlgItemMessage(hwndDlg,IDC_COMBO_AUDIO_IN_R,CB_RESETCONTENT,0,0);
+  }
+  else if (mDAC && mAudioInputDevIDs.size())
   {
     inputDevInfo = mDAC->getDeviceInfo(mAudioInputDevIDs[indevidx]);
     PopulateAudioInputList(hwndDlg, &inputDevInfo);
@@ -180,10 +207,11 @@ void IPlugAPPHost::PopulateDriverSpecificControls(HWND hwndDlg)
     PopulateAudioOutputList(hwndDlg, &outputDevInfo);
   }
 
-  if (mAudioInputDevIDs.size() && mAudioOutputDevIDs.size())
-    mState.mAudioSR = ResolveSystemSampleRate(mAudioInputDevIDs[indevidx], mAudioOutputDevIDs[outdevidx]);
+  if (mAudioOutputDevIDs.size() && (inputOff || mAudioInputDevIDs.size()))
+    mState.mAudioSR = ResolveSystemSampleRate(inputOff ? std::nullopt : std::optional<uint32_t>(mAudioInputDevIDs[indevidx]), mAudioOutputDevIDs[outdevidx]);
 
-  PopulateSampleRateList(hwndDlg, &inputDevInfo, &outputDevInfo);
+  // With the input off only the output device's rates apply
+  PopulateSampleRateList(hwndDlg, inputOff ? &outputDevInfo : &inputDevInfo, &outputDevInfo);
 }
 
 void IPlugAPPHost::PopulateAudioDialogs(HWND hwndDlg)
@@ -610,6 +638,11 @@ WDL_DLGRET IPlugAPPHost::MainDlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPA
       {
         SetTimer(hwndDlg, IDT_SCREENSHOT_TIMER, 500, nullptr); // 500ms delay
       }
+      else if (pAppHost->HasPendingAudioAlert())
+      {
+        // Audio failed to start before this window existed: tell the user now it is up
+        SetTimer(hwndDlg, IDT_AUDIO_ALERT_TIMER, 300, nullptr);
+      }
 
       return 1;
     }
@@ -623,6 +656,12 @@ WDL_DLGRET IPlugAPPHost::MainDlgProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPA
 
         // Exit the application
         DestroyWindow(hwndDlg);
+        return 0;
+      }
+      else if (wParam == IDT_AUDIO_ALERT_TIMER)
+      {
+        KillTimer(hwndDlg, IDT_AUDIO_ALERT_TIMER);
+        pAppHost->ShowPendingAudioAlert();
         return 0;
       }
       break;
