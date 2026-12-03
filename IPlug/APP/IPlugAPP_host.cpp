@@ -408,14 +408,51 @@ bool IPlugAPPHost::MIDISettingsInStateAreEqual(AppState& os, AppState& ns)
   return true;
 }
 
-uint32_t IPlugAPPHost::ResolveSystemSampleRate(uint32_t inputDeviceId, uint32_t outputDeviceId)
+bool IPlugAPPHost::AudioInputIsOff() const
+{
+#if defined OS_WIN
+  // ASIO has one device for both directions, so there is no input to turn off
+  if (mState.mAudioDriverType == kDeviceASIO)
+    return false;
+#endif
+  return std::string_view(mState.mAudioInDev.Get()) == OFF_TEXT;
+}
+
+void IPlugAPPHost::ReportAudioProblem(const char* message)
+{
+  DBGMSG("%s\n", message);
+
+  if (mNoIO || IsScreenshotMode())
+    return;
+
+  if (!gHWND)
+  {
+    mPendingAudioAlert = message; // shown once the main window is up
+    return;
+  }
+
+  MessageBox(gHWND, message, "Audio", MB_OK);
+}
+
+void IPlugAPPHost::ShowPendingAudioAlert()
+{
+  if (mPendingAudioAlert.empty() || !gHWND)
+    return;
+
+  const std::string message = std::move(mPendingAudioAlert);
+  mPendingAudioAlert.clear();
+  MessageBox(gHWND, message.c_str(), "Audio", MB_OK);
+}
+
+uint32_t IPlugAPPHost::ResolveSystemSampleRate(std::optional<uint32_t> inputDeviceId, uint32_t outputDeviceId)
 {
   if (!mDAC)
     return mState.mAudioSR > 0 ? mState.mAudioSR : 44100;
 
-  const auto inputInfo = mDAC->getDeviceInfo(inputDeviceId);
+  // No input device (input "off"): only the output device constrains the rate
+  const auto inputInfo = inputDeviceId ? mDAC->getDeviceInfo(inputDeviceId.value()) : RtAudio::DeviceInfo();
   const auto outputInfo = mDAC->getDeviceInfo(outputDeviceId);
-  const bool needsInputRateMatch = GetPlug()->MaxNChannels(ERoute::kInput) > 0 && inputInfo.inputChannels > 0;
+  const bool needsInputRateMatch = inputDeviceId && GetPlug()->MaxNChannels(ERoute::kInput) > 0 && inputInfo.inputChannels > 0;
 
   auto supportsRate = [](const RtAudio::DeviceInfo& info, uint32_t rate) {
     for (auto supportedRate : info.sampleRates)
@@ -507,23 +544,35 @@ bool IPlugAPPHost::TryToChangeAudio()
   if (mNoIO || IsScreenshotMode())
     return true;
 
-  if (!CloseAudio() || !mDAC)
+  if (!CloseAudio())
+  {
+    ReportAudioProblem("The previous audio device is still closing, so the new settings were not applied.\n\nWait a moment, then press Apply again in Preferences.");
+    return false;
+  }
+
+  if (!mDAC)
     return false;
 
+  const bool inputOff = AudioInputIsOff();
+  std::optional<uint32_t> inputID;
+
+  if (!inputOff)
+  {
 #if defined OS_WIN
-  // ASIO has one device, use the output for the input ID
-  auto inputID = GetAudioDeviceID(mState.mAudioDriverType == kDeviceASIO ? mState.mAudioOutDev.Get() : mState.mAudioInDev.Get());
+    // ASIO has one device, use the output for the input ID
+    inputID = GetAudioDeviceID(mState.mAudioDriverType == kDeviceASIO ? mState.mAudioOutDev.Get() : mState.mAudioInDev.Get());
 #elif defined OS_MAC
-  auto inputID = GetAudioDeviceID(mState.mAudioInDev.Get());
+    inputID = GetAudioDeviceID(mState.mAudioInDev.Get());
 #else
   #error NOT IMPLEMENTED
 #endif
+  }
   auto outputID = GetAudioDeviceID(mState.mAudioOutDev.Get());
 
   bool failedToFindDevice = false;
   bool resetToDefault = false;
 
-  if (!inputID)
+  if (!inputOff && !inputID)
   {
     if (mDefaultInputDev)
     {
@@ -560,9 +609,9 @@ bool IPlugAPPHost::TryToChangeAudio()
   if (failedToFindDevice)
     MessageBox(gHWND, "Please check the audio settings", "Error", MB_OK);
 
-  if (inputID && outputID)
+  if ((inputOff || inputID) && outputID)
   {
-    const auto systemSampleRate = ResolveSystemSampleRate(inputID.value(), outputID.value());
+    const auto systemSampleRate = ResolveSystemSampleRate(inputID, outputID.value());
 
     if (mState.mAudioSR != systemSampleRate)
     {
@@ -570,7 +619,39 @@ bool IPlugAPPHost::TryToChangeAudio()
       UpdateINI();
     }
 
-    return InitAudio(inputID.value(), outputID.value(), systemSampleRate, mState.mBufferSize);
+    const std::string outName = GetAudioDeviceName(outputID.value());
+    const std::string inName = inputID ? GetAudioDeviceName(inputID.value()) : std::string(OFF_TEXT);
+
+    if (!InitAudio(inputID, outputID.value(), systemSampleRate, mState.mBufferSize))
+    {
+      WDL_String msg;
+      msg.SetFormatted(1024, "Audio could not be started, so there will be no sound.\n\nOutput: %s\nInput: %s\nSample rate: %u Hz\n\n%s\n\nChoose a different device in Preferences.",
+                       outName.c_str(), inName.c_str(), systemSampleRate, mLastAudioError.c_str());
+      ReportAudioProblem(msg.Get());
+      return false;
+    }
+
+    // A rate this low is nearly always a Bluetooth headset in call mode, which is what
+    // selecting its microphone does to it. Warn once per device pair, not on every Apply.
+    if (systemSampleRate < 44100)
+    {
+      const std::string key = outName + "|" + inName + "|" + std::to_string(systemSampleRate);
+
+      if (key != mLowRateWarnedFor)
+      {
+        mLowRateWarnedFor = key;
+        WDL_String msg;
+        msg.SetFormatted(1024, "Audio is running at %u Hz, which is too low for good sound.\n\nThis usually means a Bluetooth headset is in call mode because its microphone is in use.%s",
+                         systemSampleRate,
+                         inputOff ? "\n\nCheck that no other app, or the system sound input, is using the headset's microphone."
+                                  : "\n\nIn Preferences, set Input Device to \"off\" or to a different microphone.");
+        ReportAudioProblem(msg.Get());
+      }
+    }
+    else
+      mLowRateWarnedFor.clear();
+
+    return true;
   }
 
   return false;
@@ -723,18 +804,29 @@ bool IPlugAPPHost::CloseAudio()
   return false;
 }
 
-bool IPlugAPPHost::InitAudio(uint32_t inID, uint32_t outID, uint32_t sr, uint32_t iovs)
+bool IPlugAPPHost::InitAudio(std::optional<uint32_t> inID, uint32_t outID, uint32_t sr, uint32_t iovs)
 {
+  mLastAudioError.clear();
+
   if (!CloseAudio() || !mDAC)
+  {
+    mLastAudioError = "The previous audio device is still closing.";
     return false;
+  }
 
   mAudioLifetime = std::make_shared<AudioLifetime>(this);
 
   RtAudio::StreamParameters iParams, oParams;
-  const uint32_t requestedInputChans = GetPlug()->MaxNChannels(ERoute::kInput);
-  const uint32_t requestedOutputChans = GetPlug()->MaxNChannels(ERoute::kOutput);
+  const uint32_t pluginInputChans = GetPlug()->MaxNChannels(ERoute::kInput);
+  const uint32_t pluginOutputChans = GetPlug()->MaxNChannels(ERoute::kOutput);
+  // No input device (input "off") opens the stream output-only; the plugin's inputs read silence
+  const uint32_t requestedInputChans = inID ? pluginInputChans : 0;
+  // A device with fewer outputs than the plugin (a mono Bluetooth headset in call mode) is
+  // opened with what it has; the callback folds the plugin's outputs down to it.
+  const uint32_t deviceOutputChans = mDAC->getDeviceInfo(outID).outputChannels;
+  const uint32_t requestedOutputChans = deviceOutputChans > 0 ? std::min(pluginOutputChans, deviceOutputChans) : pluginOutputChans;
 
-  iParams.deviceId = inID;
+  iParams.deviceId = inID.value_or(0);
   iParams.firstChannel = 0; // TODO: flexible channel count
 
   oParams.deviceId = outID;
@@ -745,7 +837,7 @@ bool IPlugAPPHost::InitAudio(uint32_t inID, uint32_t outID, uint32_t sr, uint32_
   mBufferSize = iovs; // mBufferSize may get changed by stream
 
   DBGMSG("trying to start audio stream @ %i sr, buffer size %i\nindev = %s\noutdev = %s\ninputs = %i\noutputs = %i\n",
-    sr, mBufferSize, GetAudioDeviceName(inID).c_str(), GetAudioDeviceName(outID).c_str(), requestedInputChans, oParams.nChannels);
+    sr, mBufferSize, inID ? GetAudioDeviceName(inID.value()).c_str() : OFF_TEXT, GetAudioDeviceName(outID).c_str(), requestedInputChans, oParams.nChannels);
 
   RtAudio::StreamOptions options;
   options.flags = RTAUDIO_NONINTERLEAVED;
@@ -764,60 +856,73 @@ bool IPlugAPPHost::InitAudio(uint32_t inID, uint32_t outID, uint32_t sr, uint32_
   mIPlug->SetSampleRate(mSampleRate);
   mIPlug->OnReset();
 
-  auto tryOpenStream = [&](uint32_t inputChans) {
+  auto tryOpenStream = [&](uint32_t inputChans, uint32_t outputChans) {
     iParams.nChannels = inputChans;
+    oParams.nChannels = outputChans;
+    mBufferSize = iovs; // a failed attempt may have changed it
     return mDAC->openStream(&oParams, inputChans > 0 ? &iParams : nullptr,
                             RTAUDIO_FLOAT64, sr, &mBufferSize, &AudioCallback, mAudioLifetime.get(), &options);
   };
 
-  auto status = tryOpenStream(requestedInputChans);
+  // Output channel counts to try: what the device reports, then mono in case that report
+  // was stale (a Bluetooth headset changes channel count as it enters or leaves call mode).
+  // For each: the requested inputs, then one (a mono mic on a stereo plugin), then none.
+  uint32_t outputAttempts[2] = { requestedOutputChans, 1 };
+  const int nOutputAttempts = requestedOutputChans > 1 ? 2 : 1;
+  uint32_t inputAttempts[3] = { requestedInputChans, 1, 0 };
+  const int firstInputAttempt = requestedInputChans > 1 ? 0 : (requestedInputChans == 1 ? 1 : 2);
 
-  // If requested channel count fails (e.g., stereo on a mono mic), try fewer channels
-  if (status != RtAudioErrorType::RTAUDIO_NO_ERROR && requestedInputChans > 1)
-  {
-    DBGMSG("Retrying audio stream with 1 input channel after failure: %s\n", mDAC->getErrorText().c_str());
-    if (mDAC->isStreamOpen())
-      mDAC->closeStream();
-    status = tryOpenStream(1);
-  }
+  auto status = RtAudioErrorType::RTAUDIO_INVALID_USE;
 
-  if (status != RtAudioErrorType::RTAUDIO_NO_ERROR && requestedInputChans > 0)
+  for (int o = 0; o < nOutputAttempts && status != RtAudioErrorType::RTAUDIO_NO_ERROR; o++)
   {
-    DBGMSG("Retrying audio stream with no input channels after failure: %s\n", mDAC->getErrorText().c_str());
-    if (mDAC->isStreamOpen())
-      mDAC->closeStream();
-    status = tryOpenStream(0);
+    for (int i = firstInputAttempt; i < 3 && status != RtAudioErrorType::RTAUDIO_NO_ERROR; i++)
+    {
+      if (mDAC->isStreamOpen())
+        mDAC->closeStream();
+
+      status = tryOpenStream(inputAttempts[i], outputAttempts[o]);
+
+      if (status != RtAudioErrorType::RTAUDIO_NO_ERROR)
+      {
+        mLastAudioError = mDAC->getErrorText();
+        DBGMSG("Audio stream with %u inputs, %u outputs failed: %s\n", inputAttempts[i], outputAttempts[o], mLastAudioError.c_str());
+      }
+    }
   }
 
   if (status != RtAudioErrorType::RTAUDIO_NO_ERROR)
-  {
-    DBGMSG("%s", mDAC->getErrorText().c_str());
     return false;
-  }
 
+  mLastAudioError.clear();
   mOpenedInputChans = iParams.nChannels;
   mOpenedOutputChans = oParams.nChannels;
+  mAudioLifetime->outputChannels = mOpenedOutputChans;
 
-  // Allocate input buffer pointers up to the plugin's requested count.
-  // If the device has fewer channels (e.g., mono mic for a stereo plugin),
-  // extra channels point to a silence buffer so ProcessBlock doesn't read
-  // out of bounds.
-  for (uint32_t i = 0; i < requestedInputChans; i++)
+  // The plugin always gets its full channel count. Inputs the device does not
+  // have (a mono mic, or input "off") point at a silence buffer; outputs go to a
+  // scratch buffer when the device has fewer channels than the plugin.
+  mInputBufPtrs.Empty();
+  mOutputBufPtrs.Empty();
+
+  for (uint32_t i = 0; i < pluginInputChans; i++)
   {
     mInputBufPtrs.Add(nullptr); //will be set in callback (or silence for missing channels)
   }
 
-  for (uint32_t i = 0; i < mOpenedOutputChans; i++)
+  for (uint32_t i = 0; i < pluginOutputChans; i++)
   {
     mOutputBufPtrs.Add(nullptr); //will be set in callback
   }
 
   // Pre-allocate silence buffer for missing input channels
-  mSilenceBuf.resize(mBufferSize, 0.0);
+  mSilenceBuf.assign(std::max<size_t>(mBufferSize, APP_SIGNAL_VECTOR_SIZE), 0.0);
+  mOutputScratch.assign(static_cast<size_t>(pluginOutputChans) * APP_SIGNAL_VECTOR_SIZE, 0.0);
     
   if (mDAC->startStream() != RTAUDIO_NO_ERROR)
   {
-    DBGMSG("Error starting stream: %s\n", mDAC->getErrorText().c_str());
+    mLastAudioError = mDAC->getErrorText();
+    DBGMSG("Error starting stream: %s\n", mLastAudioError.c_str());
     return false;
   }
 
@@ -898,6 +1003,11 @@ int IPlugAPPHost::AudioCallback(void* pOutputBuffer, void* pInputBuffer, uint32_
   double* pInputBufferD = static_cast<double*>(pInputBuffer);
   double* pOutputBufferD = static_cast<double*>(pOutputBuffer);
 
+  // Fewer device outputs than plugin outputs: render to scratch and fold down
+  const int nPluginOuts = _this->mOutputBufPtrs.GetSize();
+  const bool foldDown = nouts > 0 && nouts < nPluginOuts;
+  double* pScratch = _this->mOutputScratch.data();
+
   bool startWait = _this->mVecWait >= APP_N_VECTOR_WAIT; // wait APP_N_VECTOR_WAIT * iovs before processing audio, to avoid clicks
   bool doFade = _this->mVecWait == APP_N_VECTOR_WAIT || _this->mAudioEnding;
   
@@ -924,9 +1034,17 @@ int IPlugAPPHost::AudioCallback(void* pOutputBuffer, void* pInputBuffer, uint32_
           _this->mInputBufPtrs.Set(c, _this->mSilenceBuf.data());
         }
 
-        for (int c = 0; c < nouts; c++)
+        if (foldDown)
         {
-          _this->mOutputBufPtrs.Set(c, (pOutputBufferD + (c * nFrames)) + i);
+          for (int c = 0; c < nPluginOuts; c++)
+            _this->mOutputBufPtrs.Set(c, pScratch + (c * APP_SIGNAL_VECTOR_SIZE));
+        }
+        else
+        {
+          for (int c = 0; c < nouts; c++)
+          {
+            _this->mOutputBufPtrs.Set(c, (pOutputBufferD + (c * nFrames)) + i);
+          }
         }
 
         _this->mIPlug->AppProcess(_this->mInputBufPtrs.GetList(), _this->mOutputBufPtrs.GetList(), APP_SIGNAL_VECTOR_SIZE);
@@ -934,9 +1052,26 @@ int IPlugAPPHost::AudioCallback(void* pOutputBuffer, void* pInputBuffer, uint32_
         _this->mSamplesElapsed += APP_SIGNAL_VECTOR_SIZE;
       }
       
-      for (int c = 0; c < nouts; c++)
+      if (foldDown)
       {
-        pOutputBufferD[c * nFrames + i] *= APP_MULT;
+        // Device channel c carries the average of plugin channels c, c + nouts, ...
+        for (int c = 0; c < nouts; c++)
+        {
+          double sum = 0.0;
+          int n = 0;
+
+          for (int p = c; p < nPluginOuts; p += nouts, n++)
+            sum += pScratch[p * APP_SIGNAL_VECTOR_SIZE + _this->mBufIndex];
+
+          pOutputBufferD[c * nFrames + i] = (sum / n) * APP_MULT;
+        }
+      }
+      else
+      {
+        for (int c = 0; c < nouts; c++)
+        {
+          pOutputBufferD[c * nFrames + i] *= APP_MULT;
+        }
       }
 
       _this->mBufIndex++;
