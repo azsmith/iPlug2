@@ -210,7 +210,7 @@ public:
   /** Returns the a validated audio device ID linked to a particular name
   * @param name The name of the audio device to test
   * @return The ID RTAudio has given the audio device if found */
-  std::optional<uint32_t> GetAudioDeviceID(const char* name) const;
+  std::optional<uint32_t> GetAudioDeviceID(const char* name, ERoute direction) const;
   
   /** @param direction Either kInput or kOutput
    * @param name The name of the midi device

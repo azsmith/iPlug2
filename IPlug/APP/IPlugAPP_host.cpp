@@ -10,6 +10,9 @@
 
 #include "IPlugAPP_host.h"
 
+#include <algorithm>
+#include <functional>
+
 #ifdef OS_WIN
 #include <sys/stat.h>
 #include "win32_utf8.h"
@@ -241,23 +244,34 @@ std::string IPlugAPPHost::GetAudioDeviceName(uint32_t deviceID) const
   }
 }
 
-std::optional<uint32_t> IPlugAPPHost::GetAudioDeviceID(const char* deviceNameToTest) const
+std::optional<uint32_t> IPlugAPPHost::GetAudioDeviceID(const char* deviceNameToTest, ERoute direction) const
 {
   if (!mDAC)
     return std::nullopt;
   auto deviceIDs = mDAC->getDeviceIds();
+  std::optional<uint32_t> nameOnlyMatch;
 
+  // Two devices can share a name: macOS exposes a Bluetooth headset as an input-only
+  // device and an output-only device, both called e.g. "AirPods Pro". Prefer the one
+  // that has channels in the direction asked for.
   for (auto deviceID : deviceIDs)
   {
     auto name = GetAudioDeviceName(deviceID);
 
     if (std::string_view(deviceNameToTest) == name)
     {
-      return deviceID;
+      const auto info = mDAC->getDeviceInfo(deviceID);
+      const auto nChans = direction == ERoute::kInput ? info.inputChannels : info.outputChannels;
+
+      if (nChans > 0)
+        return deviceID;
+
+      if (!nameOnlyMatch)
+        nameOnlyMatch = deviceID;
     }
   }
-  
-  return std::nullopt;
+
+  return nameOnlyMatch;
 }
 
 int IPlugAPPHost::GetMIDIPortNumber(ERoute direction, const char* nameToTest) const
@@ -560,14 +574,14 @@ bool IPlugAPPHost::TryToChangeAudio()
   {
 #if defined OS_WIN
     // ASIO has one device, use the output for the input ID
-    inputID = GetAudioDeviceID(mState.mAudioDriverType == kDeviceASIO ? mState.mAudioOutDev.Get() : mState.mAudioInDev.Get());
+    inputID = GetAudioDeviceID(mState.mAudioDriverType == kDeviceASIO ? mState.mAudioOutDev.Get() : mState.mAudioInDev.Get(), ERoute::kInput);
 #elif defined OS_MAC
-    inputID = GetAudioDeviceID(mState.mAudioInDev.Get());
+    inputID = GetAudioDeviceID(mState.mAudioInDev.Get(), ERoute::kInput);
 #else
   #error NOT IMPLEMENTED
 #endif
   }
-  auto outputID = GetAudioDeviceID(mState.mAudioOutDev.Get());
+  auto outputID = GetAudioDeviceID(mState.mAudioOutDev.Get(), ERoute::kOutput);
 
   bool failedToFindDevice = false;
   bool resetToDefault = false;
@@ -611,7 +625,7 @@ bool IPlugAPPHost::TryToChangeAudio()
 
   if ((inputOff || inputID) && outputID)
   {
-    const auto systemSampleRate = ResolveSystemSampleRate(inputID, outputID.value());
+    auto systemSampleRate = ResolveSystemSampleRate(inputID, outputID.value());
 
     if (mState.mAudioSR != systemSampleRate)
     {
@@ -629,6 +643,17 @@ bool IPlugAPPHost::TryToChangeAudio()
                        outName.c_str(), inName.c_str(), systemSampleRate, mLastAudioError.c_str());
       ReportAudioProblem(msg.Get());
       return false;
+    }
+
+    // InitAudio falls back to another rate when the device refuses the resolved one
+    const auto openedSampleRate = static_cast<uint32_t>(mSampleRate);
+
+    if (openedSampleRate != systemSampleRate)
+    {
+      systemSampleRate = openedSampleRate;
+      mState.mAudioSR = openedSampleRate;
+      mActiveState = mState;
+      UpdateINI();
     }
 
     // A rate this low is nearly always a Bluetooth headset in call mode, which is what
@@ -845,16 +870,32 @@ bool IPlugAPPHost::InitAudio(std::optional<uint32_t> inID, uint32_t outID, uint3
 
   mBufIndex = 0;
   mSamplesElapsed = 0;
-  mSampleRate = static_cast<double>(sr);
   mVecWait = 0;
   mAudioEnding = false;
   mAudioDone = false;
   mOpenedInputChans = 0;
   mOpenedOutputChans = 0;
-  
-  mIPlug->SetBlockSize(APP_SIGNAL_VECTOR_SIZE);
-  mIPlug->SetSampleRate(mSampleRate);
-  mIPlug->OnReset();
+
+  // Rates to try: the resolved one, then the rate the output device is running at now,
+  // then its other rates from the highest down. A Bluetooth headset whose microphone is
+  // held by another app lists 48 kHz but cannot leave its call-mode rate, so the
+  // resolved rate times out; opening at the current rate gives sound instead of none.
+  std::vector<uint32_t> rateAttempts { sr };
+  {
+    const auto outputInfo = mDAC->getDeviceInfo(outID);
+    auto addRate = [&](uint32_t rate) {
+      if (rate > 0 && std::find(rateAttempts.begin(), rateAttempts.end(), rate) == rateAttempts.end())
+        rateAttempts.push_back(rate);
+    };
+
+    addRate(outputInfo.currentSampleRate);
+
+    auto otherRates = outputInfo.sampleRates;
+    std::sort(otherRates.begin(), otherRates.end(), std::greater<uint32_t>());
+
+    for (auto rate : otherRates)
+      addRate(rate);
+  }
 
   auto tryOpenStream = [&](uint32_t inputChans, uint32_t outputChans) {
     iParams.nChannels = inputChans;
@@ -873,28 +914,49 @@ bool IPlugAPPHost::InitAudio(std::optional<uint32_t> inID, uint32_t outID, uint3
   const int firstInputAttempt = requestedInputChans > 1 ? 0 : (requestedInputChans == 1 ? 1 : 2);
 
   auto status = RtAudioErrorType::RTAUDIO_INVALID_USE;
+  std::string firstError;
 
-  for (int o = 0; o < nOutputAttempts && status != RtAudioErrorType::RTAUDIO_NO_ERROR; o++)
+  for (size_t r = 0; r < rateAttempts.size() && status != RtAudioErrorType::RTAUDIO_NO_ERROR; r++)
   {
-    for (int i = firstInputAttempt; i < 3 && status != RtAudioErrorType::RTAUDIO_NO_ERROR; i++)
+    sr = rateAttempts[r];
+    bool rateRefused = false;
+
+    for (int o = 0; o < nOutputAttempts && !rateRefused && status != RtAudioErrorType::RTAUDIO_NO_ERROR; o++)
     {
-      if (mDAC->isStreamOpen())
-        mDAC->closeStream();
-
-      status = tryOpenStream(inputAttempts[i], outputAttempts[o]);
-
-      if (status != RtAudioErrorType::RTAUDIO_NO_ERROR)
+      for (int i = firstInputAttempt; i < 3 && !rateRefused && status != RtAudioErrorType::RTAUDIO_NO_ERROR; i++)
       {
-        mLastAudioError = mDAC->getErrorText();
-        DBGMSG("Audio stream with %u inputs, %u outputs failed: %s\n", inputAttempts[i], outputAttempts[o], mLastAudioError.c_str());
+        if (mDAC->isStreamOpen())
+          mDAC->closeStream();
+
+        status = tryOpenStream(inputAttempts[i], outputAttempts[o]);
+
+        if (status != RtAudioErrorType::RTAUDIO_NO_ERROR)
+        {
+          mLastAudioError = mDAC->getErrorText();
+          DBGMSG("Audio stream @ %u Hz with %u inputs, %u outputs failed: %s\n", sr, inputAttempts[i], outputAttempts[o], mLastAudioError.c_str());
+
+          if (firstError.empty())
+            firstError = mLastAudioError;
+
+          // Each refused rate change costs a multi-second timeout inside RtAudio and no
+          // channel count will fix it, so go straight to the next rate.
+          rateRefused = mLastAudioError.find("sample rate") != std::string::npos;
+        }
       }
     }
   }
 
   if (status != RtAudioErrorType::RTAUDIO_NO_ERROR)
+  {
+    mLastAudioError = firstError;
     return false;
+  }
 
   mLastAudioError.clear();
+  mSampleRate = static_cast<double>(sr);
+  mIPlug->SetBlockSize(APP_SIGNAL_VECTOR_SIZE);
+  mIPlug->SetSampleRate(mSampleRate);
+  mIPlug->OnReset();
   mOpenedInputChans = iParams.nChannels;
   mOpenedOutputChans = oParams.nChannels;
   mAudioLifetime->outputChannels = mOpenedOutputChans;
